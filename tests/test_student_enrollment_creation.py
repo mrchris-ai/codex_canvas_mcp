@@ -123,7 +123,8 @@ class StudentEnrollmentCreationTests(unittest.TestCase):
                                      "approved_sis_enrollment_import_fingerprints",
                                      "approved_student_reactivation_fingerprints",
                                      "approved_student_enrollment_deletion_fingerprints",
-                                     "approved_course_enrollment_targets"}}
+                                     "approved_course_enrollment_targets",
+                                     "approved_section_crosslisting_fingerprints"}}
             policy.update(version=5, enabled=True)
             path.write_text(json.dumps(policy))
             with mock.patch.dict(os.environ, {"CANVAS_WRITE_POLICY": str(path)}), \
@@ -172,7 +173,8 @@ class StudentEnrollmentCreationTests(unittest.TestCase):
                                             "approved_sis_enrollment_import_fingerprints",
                                             "approved_student_reactivation_fingerprints",
                                             "approved_student_enrollment_deletion_fingerprints",
-                                            "approved_course_enrollment_targets"}}
+                                            "approved_course_enrollment_targets",
+                                            "approved_section_crosslisting_fingerprints"}}
                 path.write_text(json.dumps({**version_8, "version": 8}))
                 self.assertEqual(REAL_WRITE_POLICY(), current)
                 legacy = {**version_8, "version": 7,

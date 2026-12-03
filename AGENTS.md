@@ -50,6 +50,10 @@ These rules apply to the entire repository.
 - Preserve unrelated policy grants and mode 0600. Remove only request-added targets after verification. Verify identity and active login state before updating, and requested plus protected fields afterward. Never automatically retry or roll back an uncertain update.
 - One student account may be created through the dedicated preview and creation tools after an explicit human request for the verified identity and institutional email. Require the active root account, Canvas login and SIS permissions, duplicate checks, an exact origin-bound fingerprint from policy version 9 or later, preview confirmation, and MCP-client approval. The login email is lowercased and must match exactly one domain from `CANVAS_USER_CREATION_EMAIL_DOMAINS`, defaulting to `sdccd.edu` and `student.sdccd.edu`. Subdomains and lookalikes are rejected. `send_confirmation` maps to Canvas `pseudonym[send_confirmation]`, defaults to true, and is part of the approval fingerprint. The human's request authorizes temporary setup for that exact fingerprint. Remove the temporary grant after the attempt. Verify the names, login, SIS ID, and email channel. No bulk operations, passwords, role changes, enrollments, account deletion, merging, reactivation, or authentication-provider changes belong in this tool.
 
+## Section cross-listing
+
+- An authorized section move requires its own exact origin- and direction-bound temporary grant in policy version 14, preview confirmation, enabled policy and MCP-client approval. Undo requires separate authorization. Verify both shells, the complete expected membership, account, term, origins and enrollment counts before and after each mutation. Reconcile uncertain outcomes through reads.
+
 ## Change discipline
 
 - Keep GitHub synchronized with connector changes: after validation, commit and push the scoped changes to a review branch and open or update its pull request. Report the link and merge status; do not leave installed changes only on this Mac. Never publish private policy files, credentials, or production user data.

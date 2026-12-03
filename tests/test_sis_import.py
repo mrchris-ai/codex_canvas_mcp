@@ -253,7 +253,8 @@ class SisImportTests(unittest.TestCase):
                    if k not in {'approved_sis_enrollment_import_fingerprints',
                                 'approved_student_reactivation_fingerprints',
                                 'approved_student_enrollment_deletion_fingerprints',
-                                'approved_course_enrollment_targets'}}
+                                'approved_course_enrollment_targets',
+                                'approved_section_crosslisting_fingerprints'}}
             old['version'] = 9; path.write_text(json.dumps(old))
             self.assertEqual(REAL_POLICY()['approved_sis_enrollment_import_fingerprints'], [])
             for bad in ([True], ['*'], ['a'*64, 'a'*64], 'a'*64):
