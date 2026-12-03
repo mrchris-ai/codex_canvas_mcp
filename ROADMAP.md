@@ -20,12 +20,6 @@ Each future feature needs its own narrow tool contract, least-privilege credenti
 - Template copying, root-account creation, publication, SIS identifiers, and bulk provisioning remain deferred.
 - Local operators must approve only intended development subaccounts; the connector cannot infer institutional production/development classification.
 
-### Cross-listing
-
-- Preview parent and child enrollment effects before making a change.
-- Verify term, account, and section compatibility.
-- Design a separately confirmed undo path.
-
 ### User administration
 
 - Explicitly authorized username, primary email, and SIS ID updates are implemented through exact-target preview/update tools. Single student account creation uses its own guarded preview and create tools, with an exact login domain and a fingerprinted account-email choice. Other account operations remain deferred.

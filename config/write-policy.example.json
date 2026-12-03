@@ -1,5 +1,5 @@
 {
-  "version": 13,
+  "version": 14,
   "enabled": false,
   "approved_course_ids": [],
   "approved_rubric_delete_course_ids": [],
@@ -14,5 +14,6 @@
   "approved_sis_enrollment_import_fingerprints": [],
   "approved_student_reactivation_fingerprints": [],
   "approved_student_enrollment_deletion_fingerprints": [],
-  "approved_course_enrollment_targets": []
+  "approved_course_enrollment_targets": [],
+  "approved_section_crosslisting_fingerprints": []
 }

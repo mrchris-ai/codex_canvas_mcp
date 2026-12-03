@@ -157,7 +157,8 @@ class UserUpdateTests(unittest.TestCase):
                                          'approved_sis_enrollment_import_fingerprints',
                                          'approved_student_reactivation_fingerprints',
                                          'approved_student_enrollment_deletion_fingerprints',
-                                         'approved_course_enrollment_targets'}}
+                                         'approved_course_enrollment_targets',
+                                         'approved_section_crosslisting_fingerprints'}}
                 legacy['version'] = 5
                 path.write_text(json.dumps(legacy))
                 self.assertEqual(server.write_policy()['approved_user_update_targets'], [])
