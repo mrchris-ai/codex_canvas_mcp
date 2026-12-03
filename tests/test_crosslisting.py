@@ -116,7 +116,7 @@ class PolicyTests(unittest.TestCase):
             path.touch(mode=0o600)
             with patch.dict(os.environ, {"CANVAS_WRITE_POLICY": str(path)}):
                 p = server.disabled_policy()
-                legacy = {k: v for k, v in p.items() if k != x.POLICY_KEY}
+                legacy = {k: v for k, v in p.items() if k not in {x.POLICY_KEY, "approved_student_deactivation_grants"}}
                 path.write_text(json.dumps(legacy | {"version": 13}))
                 self.assertEqual(server.write_policy()[x.POLICY_KEY], [])
                 for invalid in ("*", ["*"], ["a"*64]*2):
