@@ -15,7 +15,9 @@ GRANTS = "approved_student_record_restore_grants"
 C, U, A, Q = 30, 50, 70, 90
 
 
-class RecordRestoreTests(unittest.TestCase):
+class RestoreFixture:
+    """Shared fake Canvas; holds no tests."""
+
     def setUp(self):
         self.policy = {**server.disabled_policy(), "enabled": True}
         self.submission = {"user_id": U, "workflow_state": "unsubmitted", "score": None, "submitted_at": None,
@@ -51,6 +53,8 @@ class RecordRestoreTests(unittest.TestCase):
             return copy.deepcopy(self.submission)
         if path == f"/api/v1/courses/{C}/quizzes/{Q}":
             return copy.deepcopy(self.quiz)
+        if path == f"/api/v1/users/{U}/files":
+            return copy.deepcopy(getattr(self, "user_files", []))
         raise AssertionError(path)
 
     def fake_list(self, path, query):
@@ -79,6 +83,15 @@ class RecordRestoreTests(unittest.TestCase):
             self.submission.update(submission_type="online_quiz", score=1.0, attempt=1,
                                    submitted_at="2026-12-09T00:00:00Z", workflow_state="graded")
             return {"quiz_submissions": [{"id": 600}]}
+        if method == "POST" and path == f"/api/v1/courses/{C}/assignments/{A}/submissions/{U}/files":
+            return {"upload_url": "https://storage.example.com/up", "upload_params": {"k": "v"}}
+        if method == "POST" and path == f"/api/v1/courses/{C}/assignments/{A}/submissions":
+            if getattr(self, "submit_error", None):
+                raise self.submit_error
+            fid = data["submission"]["file_ids"][0]
+            self.submission.update(submission_type="online_upload", attempt=1,
+                                   submitted_at="2026-12-09T00:00:00Z", attachments=[{"id": fid, "size": 13}])
+            return {}
         if method == "PUT":
             sub = data["submission"]
             if "posted_grade" in sub:
@@ -104,7 +117,8 @@ class RecordRestoreTests(unittest.TestCase):
         self.policy[GRANTS] = [preview["approval_fingerprint"]]
         return {**args, "confirmation": preview["confirmation"]}
 
-    # tests --------------------------------------------------------------------
+
+class RecordRestoreTests(RestoreFixture, unittest.TestCase):
     def test_preview_is_read_only(self):
         result = record_restore.preview(self.quiz_args())
         self.assertTrue(result["read_only"])
@@ -240,6 +254,47 @@ class RecordRestoreTests(unittest.TestCase):
             self.assertFalse(tools[name]["annotations"]["readOnlyHint"])
             self.assertTrue(tools[name]["annotations"]["destructiveHint"])
             self.assertIn(name, [t["name"] for t in server.TOOLS])
+
+
+class RecordRestoreFileTests(RestoreFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.assignment.update(submission_types=["online_upload"], quiz_id=None)
+        self.root = tempfile.TemporaryDirectory(); self.addCleanup(self.root.cleanup)
+        self.data = b"%PDF-1.4 test"
+        self.path = Path(self.root.name, "work.pdf"); self.path.write_bytes(self.data)
+        mock.patch.dict(os.environ, {"CANVAS_RECORD_RESTORE_ROOT": self.root.name}).start()
+        self.storage = mock.patch.object(server, "post_image_payload", return_value=(201, "/api/v1/files/77")).start()
+        mock.patch.object(server, "request_canvas_location", return_value={"id": 77, "size": len(self.data)}).start()
+
+    def file_args(self):
+        return {"operation": "file_submission", "course_id": C, "canvas_user_id": U, "assignment_id": A,
+                "file_path": str(self.path), "sha256": hashlib.sha256(self.data).hexdigest(),
+                "size": len(self.data)}
+
+    def test_submit_happens_inside_temporary_student_window(self):
+        result = record_restore.restore_file_submission(self.approve(self.file_args()))
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["file_id"], 77)
+        calls = [(w[0], w[1]) for w in self.writes]
+        submit = calls.index(("POST", f"/api/v1/courses/{C}/assignments/{A}/submissions"))
+        self.assertEqual(calls[submit - 1], ("POST", f"/api/v1/courses/{C}/assignments/{A}/overrides"))
+        self.assertEqual(calls[submit + 1], ("DELETE", f"/api/v1/courses/{C}/assignments/{A}/overrides/400"))
+        self.assertEqual(self.overrides, [])
+
+    def test_existing_identical_upload_is_reused_not_duplicated(self):
+        self.user_files = [{"id": 55, "display_name": "work.pdf", "size": len(self.data),
+                            "upload_status": "success", "content-type": "application/pdf"}]
+        result = record_restore.restore_file_submission(self.approve(self.file_args()))
+        self.assertEqual(result["file_id"], 55)
+        self.storage.assert_not_called()
+
+    def test_window_closed_when_submit_is_refused(self):
+        self.submit_error = RuntimeError("403")
+        with self.assertRaises(RuntimeError):
+            record_restore.restore_file_submission(self.approve(self.file_args()))
+        self.assertEqual(self.writes[-1][0], "DELETE")
+        self.assertEqual(self.overrides, [])
 
 
 class RecordRestorePolicyTests(unittest.TestCase):
