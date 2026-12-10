@@ -34,10 +34,10 @@ import certifi
 from canvas_mcp.content_authorization import CONTENT_AUTHORIZATION_GUIDANCE, CONTENT_WRITE_TOOLS
 
 SERVER_NAME = "codex-canvas-mcp"
-SERVER_VERSION = "0.22.1"
+SERVER_VERSION = "0.23.0"
 # 13 is the first schema that contains both lineages: branch versions 10–12
 # (SIS import, reactivation, deletion) and main's course-enrollment targets.
-POLICY_VERSION = 15
+POLICY_VERSION = 16
 PROTOCOL_VERSION = "2025-03-26"
 PROVISIONING_AUTHORIZATION_GUIDANCE = (
     "Carry forward the human's authorization for the exact provisioning task. "
@@ -236,6 +236,7 @@ def disabled_policy() -> dict[str, Any]:
         "approved_course_enrollment_targets": [],
         "approved_section_crosslisting_fingerprints": [],
         "approved_student_deactivation_grants": [],
+        "approved_student_record_restore_grants": [],
     }
 
 
@@ -275,6 +276,8 @@ def expected_policy_keys(version: int) -> set[str]:
         keys.add("approved_section_crosslisting_fingerprints")
     if version >= 15:
         keys.add("approved_student_deactivation_grants")
+    if version >= 16:
+        keys.add("approved_student_record_restore_grants")
     return keys
 
 
@@ -458,6 +461,11 @@ def write_policy(path: Path | None = None) -> dict[str, Any]:
             not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
             for value in crosslisting_grants) or len(crosslisting_grants) != len(set(crosslisting_grants))):
         raise ConfigurationError("Section cross-listing grants must be unique SHA-256 fingerprints.")
+    restore_grants = policy.get("approved_student_record_restore_grants", [])
+    if (not isinstance(restore_grants, list) or any(
+            not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
+            for value in restore_grants) or len(restore_grants) != len(set(restore_grants))):
+        raise ConfigurationError("Student record restore grants must be unique SHA-256 fingerprints.")
     enrollment_targets = policy.get("approved_course_enrollment_targets", [])
     if not isinstance(enrollment_targets, list):
         raise ConfigurationError("approved_course_enrollment_targets must be a list.")
@@ -478,6 +486,7 @@ def write_policy(path: Path | None = None) -> dict[str, Any]:
         "approved_student_enrollment_deletion_fingerprints": deletion_fingerprints,
         "approved_course_enrollment_targets": validated_enrollments,
         "approved_section_crosslisting_fingerprints": crosslisting_grants,
+        "approved_student_record_restore_grants": restore_grants,
         "approved_student_deactivation_grants": validate_deactivation_grants(policy.get("approved_student_deactivation_grants", [])),
         **provision_policy,
         "version": POLICY_VERSION,
@@ -3536,12 +3545,13 @@ for _name, _apply in (("canvas_preview_course_enrollment", False), ("canvas_enro
     })
 
 
-from canvas_mcp import crosslisting, enrollment_deletion, reactivation, sis_import
+from canvas_mcp import crosslisting, enrollment_deletion, reactivation, record_restore, sis_import
 
 TOOLS.extend(crosslisting.tools())
 TOOLS.extend(sis_import.tools())
 TOOLS.extend(reactivation.tools())
 TOOLS.extend(enrollment_deletion.tools())
+TOOLS.extend(record_restore.tools())
 
 for _tool in TOOLS:
     if _tool["name"] in CONTENT_WRITE_TOOLS:
@@ -3549,6 +3559,8 @@ for _tool in TOOLS:
 
 
 def call_tool(name: str, args: dict[str, Any]) -> Any:
+    if name in record_restore.RUNNERS:
+        return record_restore.run(name, args)
     if name in crosslisting.OPERATIONS:
         return crosslisting.run(name, args)
     if name == "canvas_preview_student_enrollment_deletion":
