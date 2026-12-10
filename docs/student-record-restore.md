@@ -8,7 +8,7 @@ Restores one student's lost assignment records (Classic Quiz attempts, PDF file 
 | --- | --- |
 | `canvas_preview_student_record_restore` | Read-only checks; returns the approval fingerprint and confirmation. |
 | `canvas_restore_quiz_attempt` | Temporary student-only override, then start, answer and complete the quiz as the student with the exact backed-up answers; the override is always deleted and the automatic score is verified. |
-| `canvas_restore_file_submission` | Submit-for-student of one PDF under `CANVAS_RECORD_RESTORE_ROOT` matching the approved size and SHA-256, inside the same temporary student-only window (Canvas refuses proxy submissions to a locked assignment). An identical earlier upload of the same file for the student is reused. |
+| `canvas_restore_file_submission` | Submit-for-student of one PDF under `CANVAS_RECORD_RESTORE_ROOT` matching the approved size and SHA-256, inside the same temporary student-only window (Canvas refuses proxy submissions to a locked assignment). The verified bytes are always uploaded fresh; files already in the student's folder are never reused. |
 | `canvas_restore_submission_grade` | Set the score if empty, late status `none`, and one comment. |
 
 ## Policy

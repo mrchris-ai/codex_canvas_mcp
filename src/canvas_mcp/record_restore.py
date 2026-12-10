@@ -366,15 +366,6 @@ def restore_quiz_attempt(args: dict[str, Any]) -> dict[str, Any]:
             "submitted_at": after.get("submitted_at"), "temporary_override_removed": override_id}
 
 
-def _existing_upload(t: dict[str, Any], name: str, size: int) -> int | None:
-    """Reuse a file this tool already uploaded for the student (same exact name and size)."""
-    files = api.api_get(f"/api/v1/users/{t['canvas_user_id']}/files", {"search_term": name, "per_page": 50})
-    matches = [f for f in files or [] if isinstance(f, dict) and f.get("display_name") == name
-               and f.get("size") == size and f.get("upload_status") == "success"
-               and f.get("content-type") == "application/pdf"]
-    return matches[0]["id"] if len(matches) == 1 and isinstance(matches[0].get("id"), int) else None
-
-
 def _upload_for_student(t: dict[str, Any], path: Path, data: bytes) -> int:
     c, a, u = t["course_id"], t["assignment_id"], t["canvas_user_id"]
     initial = api.request_api("POST", f"/api/v1/courses/{c}/assignments/{a}/submissions/{u}/files",
@@ -409,9 +400,9 @@ def restore_file_submission(args: dict[str, Any]) -> dict[str, Any]:
         return {"target": t, "changed": False, "verified": True}
     path, data = read_restore_file(t)
     c, a, u = t["course_id"], t["assignment_id"], t["canvas_user_id"]
-    file_id = _existing_upload(t, path.name, len(data))
-    if file_id is None:
-        file_id = _upload_for_student(t, path, data)
+    # Always upload the verified bytes; never reuse a file from the student's own folder,
+    # which the student controls and could replace with different content.
+    file_id = _upload_for_student(t, path, data)
     override_id = _open_for_student(t)
     error: Exception | None = None
     try:

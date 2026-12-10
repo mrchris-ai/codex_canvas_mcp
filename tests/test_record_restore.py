@@ -282,12 +282,12 @@ class RecordRestoreFileTests(RestoreFixture, unittest.TestCase):
         self.assertEqual(calls[submit + 1], ("DELETE", f"/api/v1/courses/{C}/assignments/{A}/overrides/400"))
         self.assertEqual(self.overrides, [])
 
-    def test_existing_identical_upload_is_reused_not_duplicated(self):
+    def test_student_folder_file_is_never_reused(self):
         self.user_files = [{"id": 55, "display_name": "work.pdf", "size": len(self.data),
                             "upload_status": "success", "content-type": "application/pdf"}]
         result = record_restore.restore_file_submission(self.approve(self.file_args()))
-        self.assertEqual(result["file_id"], 55)
-        self.storage.assert_not_called()
+        self.assertEqual(result["file_id"], 77)
+        self.storage.assert_called_once()
 
     def test_window_closed_when_submit_is_refused(self):
         self.submit_error = RuntimeError("403")
