@@ -1,0 +1,268 @@
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+from canvas_mcp import server  # noqa: F401  (load server before its plug-in modules)
+from canvas_mcp import record_restore
+
+
+GRANTS = "approved_student_record_restore_grants"
+C, U, A, Q = 30, 50, 70, 90
+
+
+class RecordRestoreTests(unittest.TestCase):
+    def setUp(self):
+        self.policy = {**server.disabled_policy(), "enabled": True}
+        self.submission = {"user_id": U, "workflow_state": "unsubmitted", "score": None, "submitted_at": None,
+                           "attempt": None, "submission_type": None, "late": False, "missing": True,
+                           "late_policy_status": None, "submission_comments": [], "attachments": []}
+        self.assignment = {"id": A, "course_id": C, "published": True, "name": "Quiz 1",
+                           "quiz_id": Q, "submission_types": ["online_quiz"]}
+        self.quiz = {"id": Q, "title": "Quiz 1", "access_code": None, "ip_filter": None,
+                     "require_lockdown_browser": False}
+        self.questions = [
+            {"id": 1, "question_type": "multiple_choice_question", "points_possible": 1,
+             "answers": [{"id": 11, "weight": 100}, {"id": 12, "weight": 0}]},
+            {"id": 2, "question_type": "multiple_choice_question", "points_possible": 1,
+             "answers": [{"id": 21, "weight": 0}, {"id": 22, "weight": 100}]},
+        ]
+        self.overrides = []
+        self.writes = []
+        mock.patch.object(server, "api_get", side_effect=self.fake_read).start()
+        mock.patch.object(server, "provisioning_list", side_effect=self.fake_list).start()
+        mock.patch.object(server, "request_api", side_effect=self.fake_write).start()
+        mock.patch.object(server, "canvas_base_url", return_value="https://canvas.example.edu").start()
+        mock.patch.object(server, "canvas_token", side_effect=AssertionError("No live credentials")).start()
+        mock.patch.object(server, "write_policy", side_effect=lambda: self.policy).start()
+        self.addCleanup(mock.patch.stopall)
+
+    # fake Canvas -------------------------------------------------------------
+    def fake_read(self, path, query=None):
+        if path == f"/api/v1/courses/{C}":
+            return {"id": C, "name": "Course"}
+        if path == f"/api/v1/courses/{C}/assignments/{A}":
+            return copy.deepcopy(self.assignment)
+        if path == f"/api/v1/courses/{C}/assignments/{A}/submissions/{U}":
+            return copy.deepcopy(self.submission)
+        if path == f"/api/v1/courses/{C}/quizzes/{Q}":
+            return copy.deepcopy(self.quiz)
+        raise AssertionError(path)
+
+    def fake_list(self, path, query):
+        if path.endswith("/enrollments"):
+            return [{"id": 5, "user_id": U, "type": "StudentEnrollment", "enrollment_state": "active",
+                     "user": {"name": "Student"}}]
+        if path.endswith("/questions"):
+            return copy.deepcopy(self.questions)
+        if path.endswith("/overrides"):
+            return copy.deepcopy(self.overrides)
+        raise AssertionError(path)
+
+    def fake_write(self, method, path, query=None, data=None):
+        self.writes.append((method, path, query, copy.deepcopy(data)))
+        if method == "POST" and path.endswith("/overrides"):
+            self.overrides.append({"id": 400, "student_ids": [U]})
+            return {"id": 400}
+        if method == "DELETE" and path.endswith("/overrides/400"):
+            self.overrides = []
+            return {"id": 400}
+        if path == f"/api/v1/courses/{C}/quizzes/{Q}/submissions":
+            return {"quiz_submissions": [{"id": 600, "user_id": U, "attempt": 1, "validation_token": "tok"}]}
+        if path == "/api/v1/quiz_submissions/600/questions":
+            return {"quiz_submission_questions": []}
+        if path.endswith("/submissions/600/complete"):
+            self.submission.update(submission_type="online_quiz", score=1.0, attempt=1,
+                                   submitted_at="2026-12-09T00:00:00Z", workflow_state="graded")
+            return {"quiz_submissions": [{"id": 600}]}
+        if method == "PUT":
+            sub = data["submission"]
+            if "posted_grade" in sub:
+                self.submission["score"] = float(sub["posted_grade"])
+            self.submission["late_policy_status"] = sub["late_policy_status"]
+            if "comment" in data:
+                self.submission["submission_comments"].append({"comment": data["comment"]["text_comment"]})
+            return {}
+        raise AssertionError((method, path))
+
+    # helpers ------------------------------------------------------------------
+    def quiz_args(self, **extra):
+        return {"operation": "quiz_attempt", "course_id": C, "canvas_user_id": U, "assignment_id": A,
+                "quiz_id": Q, "answers": [{"question_id": 1, "answer_id": 11}, {"question_id": 2, "answer_id": 21}],
+                "expected_score": 1, **extra}
+
+    def grade_args(self, **extra):
+        return {"operation": "grade", "course_id": C, "canvas_user_id": U, "assignment_id": A,
+                "score": 69, "comment": "Restored.", **extra}
+
+    def approve(self, args):
+        preview = record_restore.preview(args)
+        self.policy[GRANTS] = [preview["approval_fingerprint"]]
+        return {**args, "confirmation": preview["confirmation"]}
+
+    # tests --------------------------------------------------------------------
+    def test_preview_is_read_only(self):
+        result = record_restore.preview(self.quiz_args())
+        self.assertTrue(result["read_only"])
+        self.assertEqual(result["replay_score"], 1.0)
+        self.assertEqual(self.writes, [])
+
+    def test_quiz_replay_acts_as_student_and_always_removes_override(self):
+        result = record_restore.restore_quiz_attempt(self.approve(self.quiz_args()))
+        self.assertTrue(result["verified"])
+        methods = [(w[0], w[1]) for w in self.writes]
+        self.assertEqual(methods[0], ("POST", f"/api/v1/courses/{C}/assignments/{A}/overrides"))
+        self.assertEqual(methods[-1], ("DELETE", f"/api/v1/courses/{C}/assignments/{A}/overrides/400"))
+        for method, path, query, _ in self.writes[1:-1]:
+            self.assertEqual(query, {"as_user_id": str(U)})
+        answered = self.writes[2][3]["quiz_questions"]
+        self.assertEqual(answered, [{"id": 1, "answer": 11}, {"id": 2, "answer": 21}])
+        self.assertEqual(self.writes[0][3]["assignment_override"]["student_ids"], [U])
+
+    def test_override_removed_even_when_replay_fails(self):
+        original = self.fake_write
+
+        def failing(method, path, query=None, data=None):
+            if path.endswith("/questions"):
+                self.writes.append((method, path, query, data))
+                raise RuntimeError("boom")
+            return original(method, path, query=query, data=data)
+        server.request_api.side_effect = failing
+        with self.assertRaises(RuntimeError) as ctx:
+            record_restore.restore_quiz_attempt(self.approve(self.quiz_args()))
+        self.assertIn("Do not automatically retry", str(ctx.exception))
+        self.assertEqual(self.writes[-1][0], "DELETE")
+        self.assertEqual(self.overrides, [])
+
+    def test_wrong_expected_score_or_foreign_answer_fails_before_writes(self):
+        with self.assertRaises(ValueError):
+            record_restore.preview(self.quiz_args(expected_score=2))
+        args = self.quiz_args()
+        args["answers"][0]["answer_id"] = 21
+        with self.assertRaises(ValueError):
+            record_restore.preview(args)
+        self.assertEqual(self.writes, [])
+
+    def test_answers_must_cover_exactly_the_quiz(self):
+        args = self.quiz_args()
+        args["answers"] = args["answers"][:1]
+        with self.assertRaises(ValueError):
+            record_restore.preview({**args, "expected_score": 1})
+
+    def test_existing_submission_is_never_overwritten(self):
+        self.submission.update(submitted_at="2026-01-01T00:00:00Z", attempt=1, submission_type="online_quiz",
+                               score=0.0)
+        with self.assertRaises(ValueError):
+            record_restore.preview(self.quiz_args())
+
+    def test_existing_student_override_blocks_replay(self):
+        self.overrides = [{"id": 9, "student_ids": [U]}]
+        with self.assertRaises(ValueError):
+            record_restore.preview(self.quiz_args())
+
+    def test_grant_and_confirmation_required_before_network_write(self):
+        args = self.quiz_args()
+        preview = record_restore.preview(args)
+        with self.assertRaises(PermissionError):
+            record_restore.restore_quiz_attempt({**args, "confirmation": preview["confirmation"]})
+        self.policy[GRANTS] = [preview["approval_fingerprint"]]
+        with self.assertRaises(PermissionError):
+            record_restore.restore_quiz_attempt({**args, "confirmation": "wrong"})
+        self.policy["enabled"] = False
+        with self.assertRaises(PermissionError):
+            record_restore.restore_quiz_attempt({**args, "confirmation": preview["confirmation"]})
+        self.assertEqual(self.writes, [])
+
+    def test_fingerprint_binds_origin_and_every_field(self):
+        base = record_restore.fingerprint(record_restore.target(self.grade_args()))
+        self.assertNotEqual(base, record_restore.fingerprint(record_restore.target(self.grade_args(score=70))))
+        self.assertNotEqual(base, record_restore.fingerprint(record_restore.target(self.grade_args(comment="x"))))
+        server.canvas_base_url.return_value = "https://other.example.edu"
+        self.assertNotEqual(base, record_restore.fingerprint(record_restore.target(self.grade_args())))
+
+    def test_grade_sets_score_late_status_and_comment_once(self):
+        self.assignment.update(submission_types=["on_paper"], quiz_id=None)
+        result = record_restore.restore_submission_grade(self.approve(self.grade_args()))
+        self.assertTrue(result["verified"])
+        put = [w for w in self.writes if w[0] == "PUT"][0][3]
+        self.assertEqual(put["submission"], {"late_policy_status": "none", "posted_grade": "69"})
+        again = record_restore.restore_submission_grade(self.approve(self.grade_args()))
+        self.assertFalse(again["changed"])
+
+    def test_grade_does_not_overwrite_different_score(self):
+        self.submission["score"] = 50.0
+        with self.assertRaises(ValueError):
+            record_restore.preview(self.grade_args())
+
+    def test_grade_equal_score_only_sets_status(self):
+        self.submission["score"] = 69.0
+        record_restore.restore_submission_grade(self.approve(self.grade_args(comment="")))
+        put = [w for w in self.writes if w[0] == "PUT"][0][3]
+        self.assertEqual(put, {"submission": {"late_policy_status": "none"}})
+
+    def test_unknown_or_missing_fields_rejected(self):
+        with self.assertRaises(ValueError):
+            record_restore.target({**self.grade_args(), "extra": 1})
+        with self.assertRaises(ValueError):
+            record_restore.target({**self.grade_args(), "operation": "delete"})
+        args = self.grade_args()
+        del args["comment"]
+        with self.assertRaises(ValueError):
+            record_restore.target(args)
+
+    def test_file_must_be_pdf_inside_root_and_match_hash(self):
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as other:
+            data = b"%PDF-1.4 test"
+            inside = Path(root, "work.pdf"); inside.write_bytes(data)
+            outside = Path(other, "work.pdf"); outside.write_bytes(data)
+            digest = hashlib.sha256(data).hexdigest()
+            with mock.patch.dict(os.environ, {"CANVAS_RECORD_RESTORE_ROOT": root}):
+                ok = {"operation": "file_submission", "course_id": C, "canvas_user_id": U,
+                      "assignment_id": A, "file_path": str(inside), "sha256": digest, "size": len(data)}
+                record_restore.read_restore_file(record_restore.target(ok))
+                with self.assertRaises(PermissionError):
+                    record_restore.read_restore_file(record_restore.target({**ok, "file_path": str(outside)}))
+                with self.assertRaises(ValueError):
+                    record_restore.read_restore_file(record_restore.target({**ok, "sha256": "0" * 64}))
+                txt = Path(root, "work.txt"); txt.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    record_restore.read_restore_file(record_restore.target({**ok, "file_path": str(txt)}))
+
+    def test_tool_contract_marks_writes_destructive(self):
+        tools = {t["name"]: t for t in record_restore.tools()}
+        self.assertTrue(tools["canvas_preview_student_record_restore"]["annotations"]["readOnlyHint"])
+        for name in ("canvas_restore_quiz_attempt", "canvas_restore_file_submission",
+                     "canvas_restore_submission_grade"):
+            self.assertFalse(tools[name]["annotations"]["readOnlyHint"])
+            self.assertTrue(tools[name]["annotations"]["destructiveHint"])
+            self.assertIn(name, [t["name"] for t in server.TOOLS])
+
+
+class RecordRestorePolicyTests(unittest.TestCase):
+    def test_version_16_requires_unique_fingerprints_and_v15_still_loads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "policy.json")
+            with mock.patch.dict(os.environ, {"CANVAS_WRITE_POLICY": str(path)}):
+                v15 = {k: v for k, v in server.disabled_policy().items() if k != GRANTS}
+                v15["version"] = 15
+                path.write_text(json.dumps(v15)); os.chmod(path, 0o600)
+                self.assertEqual(server.write_policy()[GRANTS], [])
+                v16 = {**server.disabled_policy(), GRANTS: ["a" * 64, "a" * 64]}
+                path.write_text(json.dumps(v16))
+                with self.assertRaises(server.ConfigurationError):
+                    server.write_policy()
+                v16[GRANTS] = ["not-a-hash"]
+                path.write_text(json.dumps(v16))
+                with self.assertRaises(server.ConfigurationError):
+                    server.write_policy()
+                v16[GRANTS] = ["b" * 64]
+                path.write_text(json.dumps(v16))
+                self.assertEqual(server.write_policy()[GRANTS], ["b" * 64])
+
+
+if __name__ == "__main__":
+    unittest.main()

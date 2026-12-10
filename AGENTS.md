@@ -54,6 +54,14 @@ These rules apply to the entire repository.
 
 - An authorized section move requires its own exact origin- and direction-bound temporary grant in policy version 14, preview confirmation, enabled policy and MCP-client approval. Undo requires separate authorization. Verify both shells, the complete expected membership, account, term, origins and enrollment counts before and after each mutation. Reconcile uncertain outcomes through reads.
 
+## Authorized student record restore exception
+
+- Added at the repository owner's explicit direction (2026-12-09). An explicit human request to restore an identified student's lost records from a trusted backup authorizes only the dedicated preview and three restore tools, each bound to one course, one Canvas user and one assignment: `canvas_restore_quiz_attempt`, `canvas_restore_file_submission` and `canvas_restore_submission_grade`.
+- Each write requires enabled private policy version 16 with the exact origin-bound fingerprint in `approved_student_record_restore_grants`, the preview confirmation and MCP-client approval. The authorized task includes its temporary exact grants without duplicate conversational approval; preserve unrelated settings and mode 0600 and remove request-added grants after verification.
+- Quiz replay acts as the student (`as_user_id`) only to submit the exact backed-up multiple-choice or true/false answers, which must reproduce the expected score. It opens the quiz for that student alone through a temporary assignment override that is always deleted, and refuses quizzes with access codes, IP filters or lockdown browsers.
+- File restore accepts only a PDF under `CANVAS_RECORD_RESTORE_ROOT` whose size and SHA-256 match the grant. Grade restore sets one score, late status `none` and one comment.
+- Never overwrite an existing submission or a different existing score. Never automatically retry an uncertain write; reconcile through reads.
+
 ## Change discipline
 
 - Keep GitHub synchronized with connector changes: after validation, commit and push the scoped changes to a review branch and open or update its pull request. Report the link and merge status; do not leave installed changes only on this Mac. Never publish private policy files, credentials, or production user data.
