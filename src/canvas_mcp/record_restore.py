@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import stat
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,13 @@ ROOT_SETTING = "CANVAS_RECORD_RESTORE_ROOT"
 MAX_RESTORE_FILE_BYTES = 50 * 1024 * 1024
 MAX_COMMENT_CHARS = 4000
 MAX_QUIZ_QUESTIONS = 200
-QUIZ_WINDOW_MINUTES = 30
+QUIZ_WINDOW_MINUTES = 10
+POST_POLL_SECONDS = (1, 2, 3, 5, 8, 13)
+_sleep = time.sleep
+POST_GRADES_MUTATION = (
+    "mutation($assignmentId: ID!, $studentIds: [ID!]) {"
+    " postAssignmentGrades(input: {assignmentId: $assignmentId, onlyStudentIds: $studentIds})"
+    " { progress { _id } errors { attribute message } } }")
 OVERRIDE_TITLE = "Record restore (temporary)"
 SUPPORTED_QUESTION_TYPES = {"multiple_choice_question", "true_false_question"}
 BASE_FIELDS = {"operation", "course_id", "canvas_user_id", "assignment_id"}
@@ -249,7 +256,9 @@ def preflight(t: dict[str, Any]) -> dict[str, Any]:
               "assignment_name": common["assignment"].get("name"),
               "current": {"workflow_state": submission.get("workflow_state"), "score": submission.get("score"),
                           "submitted_at": submission.get("submitted_at"), "attempt": submission.get("attempt"),
-                          "late": submission.get("late"), "missing": submission.get("missing")}}
+                          "late": submission.get("late"), "missing": submission.get("missing"),
+                          "late_policy_status": submission.get("late_policy_status"),
+                          "posted_at": submission.get("posted_at")}}
     op = t["operation"]
     if op == "quiz_attempt":
         quiz = _quiz_context(t, common)
@@ -268,16 +277,20 @@ def preflight(t: dict[str, Any]) -> dict[str, Any]:
         attachments = submission.get("attachments") or []
         result["already_restored"] = (submission.get("submission_type") == "online_upload"
                                       and any(a.get("size") == t["size"] for a in attachments))
-        if not result["already_restored"] and not _is_unsubmitted(submission):
-            raise ValueError("The student already has a submission; it will not be overwritten.")
+        if not result["already_restored"]:
+            if not _is_unsubmitted(submission):
+                raise ValueError("The student already has a submission; it will not be overwritten.")
+            if _student_overrides(t):
+                raise ValueError("The student already has an assignment override; inspect it first.")
     else:
         current = submission.get("score")
         if current is not None and abs(float(current) - t["score"]) > 1e-6:
             raise ValueError(f"The current score {current} differs from {t['score']}; it will not be overwritten.")
         comments = [c.get("comment") for c in submission.get("submission_comments") or []]
         result["comment_present"] = (not t["comment"]) or t["comment"] in comments
+        result["needs_post"] = bool(common["assignment"].get("post_manually")) and not submission.get("posted_at")
         result["already_restored"] = (current is not None and submission.get("late_policy_status") == "none"
-                                      and result["comment_present"])
+                                      and result["comment_present"] and not result["needs_post"])
     return result
 
 
@@ -301,6 +314,40 @@ def _uncertain(t: dict[str, Any], exc: Exception, extra: str = "") -> RuntimeErr
         "Do not automatically retry; read the submission (and any overrides) first.")
 
 
+def _open_for_student(t: dict[str, Any]) -> int:
+    now = _now()
+    window = {"unlock_at": api.format_iso8601_datetime(now - timedelta(minutes=1)),
+              "due_at": api.format_iso8601_datetime(now + timedelta(minutes=QUIZ_WINDOW_MINUTES)),
+              "lock_at": api.format_iso8601_datetime(now + timedelta(minutes=QUIZ_WINDOW_MINUTES))}
+    override = api.request_api(
+        "POST", f"/api/v1/courses/{t['course_id']}/assignments/{t['assignment_id']}/overrides",
+        data={"assignment_override": {"student_ids": [t["canvas_user_id"]], "title": OVERRIDE_TITLE, **window}})
+    if not isinstance(override, dict) or not isinstance(override.get("id"), int):
+        raise _uncertain(t, RuntimeError("override creation returned no id"))
+    return override["id"]
+
+
+def _close_for_student(t: dict[str, Any], override_id: int, error: Exception | None) -> None:
+    cleanup_error: Exception | None = None
+    try:
+        api.request_api("DELETE",
+                        f"/api/v1/courses/{t['course_id']}/assignments/{t['assignment_id']}/overrides/{override_id}")
+    except Exception as exc:
+        cleanup_error = exc
+    remaining: list[dict[str, Any]] = []
+    if cleanup_error is None:
+        try:
+            remaining = [o for o in _student_overrides(t) if o.get("id") == override_id]
+        except Exception as exc:  # unverified teardown is treated as a failed teardown
+            cleanup_error = exc
+    if cleanup_error or remaining:
+        prior = f"The write itself also failed: {error}. " if error else ""
+        raise _uncertain(t, cleanup_error or RuntimeError("temporary override still present"),
+                         f"Temporary override {override_id} may still be open for the student; delete it. {prior}")
+    if error:
+        raise _uncertain(t, error, "The temporary override was removed. ")
+
+
 def restore_quiz_attempt(args: dict[str, Any]) -> dict[str, Any]:
     t = target(args, apply=True)
     if t["operation"] != "quiz_attempt":
@@ -310,15 +357,7 @@ def restore_quiz_attempt(args: dict[str, Any]) -> dict[str, Any]:
     if before["already_restored"]:
         return {"target": t, "changed": False, "verified": True, "score": before["current"]["score"]}
     c, a, q, u = t["course_id"], t["assignment_id"], t["quiz_id"], t["canvas_user_id"]
-    now = _now()
-    window = {"unlock_at": api.format_iso8601_datetime(now - timedelta(minutes=1)),
-              "due_at": api.format_iso8601_datetime(now + timedelta(minutes=QUIZ_WINDOW_MINUTES)),
-              "lock_at": api.format_iso8601_datetime(now + timedelta(minutes=QUIZ_WINDOW_MINUTES))}
-    override = api.request_api("POST", f"/api/v1/courses/{c}/assignments/{a}/overrides",
-                               data={"assignment_override": {"student_ids": [u], "title": OVERRIDE_TITLE, **window}})
-    if not isinstance(override, dict) or not isinstance(override.get("id"), int):
-        raise _uncertain(t, RuntimeError("override creation returned no id"))
-    override_id = override["id"]
+    override_id = _open_for_student(t)
     as_student = {"as_user_id": str(u)}
     error: Exception | None = None
     try:
@@ -335,33 +374,18 @@ def restore_quiz_attempt(args: dict[str, Any]) -> dict[str, Any]:
                         query=as_student, data={"attempt": attempt, "validation_token": token})
     except Exception as exc:  # cleanup below, then report without retrying
         error = exc
-    cleanup_error: Exception | None = None
+    _close_for_student(t, override_id, error)
     try:
-        api.request_api("DELETE", f"/api/v1/courses/{c}/assignments/{a}/overrides/{override_id}")
+        after = _submission(t)
+        if after.get("submission_type") != "online_quiz" or after.get("score") != t["expected_score"]:
+            raise RuntimeError(f"read-back score {after.get('score')} != {t['expected_score']}")
     except Exception as exc:
-        cleanup_error = exc
-    remaining = [o for o in _student_overrides(t) if o.get("id") == override_id]
-    if cleanup_error or remaining:
-        raise _uncertain(t, cleanup_error or RuntimeError("temporary override still present"),
-                         f"Temporary override {override_id} may still be open for the student; delete it. ")
-    if error:
-        raise _uncertain(t, error, "The temporary override was removed. ")
-    after = _submission(t)
-    if after.get("submission_type") != "online_quiz" or after.get("score") != t["expected_score"]:
-        raise _uncertain(t, RuntimeError(f"read-back score {after.get('score')} != {t['expected_score']}"))
+        raise _uncertain(t, exc) from exc
     return {"target": t, "changed": True, "verified": True, "score": after.get("score"),
             "submitted_at": after.get("submitted_at"), "temporary_override_removed": override_id}
 
 
-def restore_file_submission(args: dict[str, Any]) -> dict[str, Any]:
-    t = target(args, apply=True)
-    if t["operation"] != "file_submission":
-        raise ValueError("This tool restores only file_submission operations.")
-    require_approval(t, args["confirmation"])
-    before = preflight(t)
-    if before["already_restored"]:
-        return {"target": t, "changed": False, "verified": True}
-    path, data = read_restore_file(t)
+def _upload_for_student(t: dict[str, Any], path: Path, data: bytes) -> int:
     c, a, u = t["course_id"], t["assignment_id"], t["canvas_user_id"]
     initial = api.request_api("POST", f"/api/v1/courses/{c}/assignments/{a}/submissions/{u}/files",
                               data={"name": path.name, "size": len(data), "content_type": "application/pdf",
@@ -380,9 +404,34 @@ def restore_file_submission(args: dict[str, Any]) -> dict[str, Any]:
         file_id = api.require_positive_id((created or {}).get("id"), "file id")
         if created.get("size") != len(data):
             raise RuntimeError("uploaded file size does not match")
+    except Exception as exc:
+        raise _uncertain(t, exc) from exc
+    return file_id
+
+
+def restore_file_submission(args: dict[str, Any]) -> dict[str, Any]:
+    t = target(args, apply=True)
+    if t["operation"] != "file_submission":
+        raise ValueError("This tool restores only file_submission operations.")
+    require_approval(t, args["confirmation"])
+    before = preflight(t)
+    if before["already_restored"]:
+        return {"target": t, "changed": False, "verified": True}
+    path, data = read_restore_file(t)
+    c, a, u = t["course_id"], t["assignment_id"], t["canvas_user_id"]
+    # Always upload the verified bytes; never reuse a file from the student's own folder,
+    # which the student controls and could replace with different content.
+    file_id = _upload_for_student(t, path, data)
+    override_id = _open_for_student(t)
+    error: Exception | None = None
+    try:
         api.request_api("POST", f"/api/v1/courses/{c}/assignments/{a}/submissions",
                         data={"submission": {"submission_type": "online_upload", "file_ids": [file_id],
                                              "user_id": u}})
+    except Exception as exc:
+        error = exc
+    _close_for_student(t, override_id, error)
+    try:
         after = _submission(t)
         if (after.get("submission_type") != "online_upload"
                 or not any(x.get("id") == file_id for x in after.get("attachments") or [])):
@@ -390,7 +439,7 @@ def restore_file_submission(args: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:
         raise _uncertain(t, exc) from exc
     return {"target": t, "changed": True, "verified": True, "file_id": file_id,
-            "submitted_at": after.get("submitted_at")}
+            "submitted_at": after.get("submitted_at"), "temporary_override_removed": override_id}
 
 
 def restore_submission_grade(args: dict[str, Any]) -> dict[str, Any]:
@@ -401,26 +450,48 @@ def restore_submission_grade(args: dict[str, Any]) -> dict[str, Any]:
     before = preflight(t)
     if before["already_restored"]:
         return {"target": t, "changed": False, "verified": True}
-    submission: dict[str, Any] = {"late_policy_status": "none"}
-    if before["current"]["score"] is None:
-        submission["posted_grade"] = format(t["score"], "g")
-    data: dict[str, Any] = {"submission": submission}
-    if t["comment"] and not before["comment_present"]:
-        data["comment"] = {"text_comment": t["comment"]}
     c, a, u = t["course_id"], t["assignment_id"], t["canvas_user_id"]
+    graded = (before["current"]["score"] is not None and before["current"].get("late_policy_status") == "none"
+              and before["comment_present"])
     try:
-        api.request_api("PUT", f"/api/v1/courses/{c}/assignments/{a}/submissions/{u}", data=data)
+        if not graded:
+            submission: dict[str, Any] = {"late_policy_status": "none"}
+            if before["current"]["score"] is None:
+                submission["posted_grade"] = format(t["score"], "g")
+            data: dict[str, Any] = {"submission": submission}
+            if t["comment"] and not before["comment_present"]:
+                data["comment"] = {"text_comment": t["comment"]}
+            api.request_api("PUT", f"/api/v1/courses/{c}/assignments/{a}/submissions/{u}", data=data)
+        posted = False
+        if before["needs_post"]:
+            _post_for_student(t)
+            posted = True
         after = _submission(t)
         comments = [x.get("comment") for x in after.get("submission_comments") or []]
         if (after.get("score") is None or abs(float(after["score"]) - t["score"]) > 1e-6
                 or after.get("late_policy_status") != "none"
-                or (t["comment"] and t["comment"] not in comments)):
-            raise RuntimeError("read-back did not match the requested score, late status or comment")
+                or (t["comment"] and t["comment"] not in comments)
+                or (before["needs_post"] and not after.get("posted_at"))):
+            raise RuntimeError("read-back did not match the requested score, late status, comment or posting")
     except Exception as exc:
         raise _uncertain(t, exc) from exc
     return {"target": t, "changed": True, "verified": True, "score": after.get("score"),
-            "late": after.get("late"), "late_policy_status": after.get("late_policy_status")}
+            "late": after.get("late"), "late_policy_status": after.get("late_policy_status"),
+            "posted_for_student": posted, "posted_at": after.get("posted_at")}
 
+
+def _post_for_student(t: dict[str, Any]) -> None:
+    """Post this one student's grade on a manually posted assignment; other students are untouched."""
+    data = api.request_graphql(POST_GRADES_MUTATION, {"assignmentId": str(t["assignment_id"]),
+                                                      "studentIds": [str(t["canvas_user_id"])]})
+    result = (data or {}).get("postAssignmentGrades") or {}
+    if result.get("errors") or not result.get("progress"):
+        raise RuntimeError("Canvas did not accept the grade posting request.")
+    for delay in POST_POLL_SECONDS:  # posting runs as a background Canvas job
+        _sleep(delay)
+        if _submission(t).get("posted_at"):
+            return
+    raise RuntimeError("the grade was not posted within the wait period")
 
 RUNNERS = {
     "canvas_preview_student_record_restore": preview,

@@ -34,7 +34,7 @@ import certifi
 from canvas_mcp.content_authorization import CONTENT_AUTHORIZATION_GUIDANCE, CONTENT_WRITE_TOOLS
 
 SERVER_NAME = "codex-canvas-mcp"
-SERVER_VERSION = "0.23.0"
+SERVER_VERSION = "0.23.2"
 # 13 is the first schema that contains both lineages: branch versions 10–12
 # (SIS import, reactivation, deletion) and main's course-enrollment targets.
 POLICY_VERSION = 16
@@ -210,6 +210,34 @@ def request_api(
         ) from exc
     except urllib.error.URLError as exc:
         raise RuntimeError("Canvas API connection failed.") from exc
+
+
+def request_graphql(query: str, variables: dict[str, Any]) -> dict[str, Any]:
+    """POST one GraphQL document to the fixed Canvas /api/graphql endpoint; raise on any error."""
+    headers = {
+        "Authorization": "Bearer " + canvas_token(),
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": f"{SERVER_NAME}/{SERVER_VERSION}",
+    }
+    body = json.dumps({"query": query, "variables": variables}).encode("utf-8")
+    request = urllib.request.Request(canvas_base_url() + "/api/graphql", data=body, method="POST", headers=headers)
+    context = ssl.create_default_context(cafile=certifi.where())
+    try:
+        with urllib.request.urlopen(request, timeout=120, context=context) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as exc:
+        detail = canvas_http_error_detail(exc)
+        suffix = f" Details: {detail}" if detail else ""
+        raise RuntimeError(f"Canvas GraphQL returned HTTP {exc.code} {exc.reason}.{suffix}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError("Canvas GraphQL connection failed.") from exc
+    if not isinstance(payload, dict) or payload.get("errors"):
+        raise RuntimeError("Canvas GraphQL reported errors.")
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise RuntimeError("Canvas GraphQL returned no data.")
+    return data
 
 
 def api_get(path: str, query: dict[str, Any] | None = None) -> Any:
