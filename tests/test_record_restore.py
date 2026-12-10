@@ -41,7 +41,17 @@ class RestoreFixture:
         mock.patch.object(server, "canvas_base_url", return_value="https://canvas.example.edu").start()
         mock.patch.object(server, "canvas_token", side_effect=AssertionError("No live credentials")).start()
         mock.patch.object(server, "write_policy", side_effect=lambda: self.policy).start()
+        self.graphql_calls = []
+        mock.patch.object(server, "request_graphql", side_effect=self.fake_graphql).start()
+        mock.patch.object(record_restore, "_sleep", lambda s: None).start()
         self.addCleanup(mock.patch.stopall)
+
+    def fake_graphql(self, query, variables):
+        self.graphql_calls.append((query, copy.deepcopy(variables)))
+        if getattr(self, "post_never_lands", False):
+            return {"postAssignmentGrades": {"progress": {"_id": "9"}, "errors": None}}
+        self.submission["posted_at"] = "2026-12-09T00:00:00Z"
+        return {"postAssignmentGrades": {"progress": {"_id": "9"}, "errors": None}}
 
     # fake Canvas -------------------------------------------------------------
     def fake_read(self, path, query=None):
@@ -217,6 +227,58 @@ class RecordRestoreTests(RestoreFixture, unittest.TestCase):
         record_restore.restore_submission_grade(self.approve(self.grade_args(comment="")))
         put = [w for w in self.writes if w[0] == "PUT"][0][3]
         self.assertEqual(put, {"submission": {"late_policy_status": "none"}})
+
+    def test_manual_post_assignment_posts_only_this_student(self):
+        self.assignment.update(submission_types=["on_paper"], quiz_id=None, post_manually=True)
+        result = record_restore.restore_submission_grade(self.approve(self.grade_args()))
+        self.assertTrue(result["posted_for_student"])
+        self.assertEqual(len(self.graphql_calls), 1)
+        query, variables = self.graphql_calls[0]
+        self.assertIn("onlyStudentIds", query)
+        self.assertEqual(variables, {"assignmentId": str(A), "studentIds": [str(U)]})
+
+    def test_graded_but_unposted_only_posts_without_rewriting_grade(self):
+        self.assignment.update(submission_types=["on_paper"], quiz_id=None, post_manually=True)
+        args = self.grade_args()
+        self.submission.update(score=69.0, late_policy_status="none", posted_at=None,
+                               submission_comments=[{"comment": args["comment"]}])
+        self.assertTrue(record_restore.preview(args)["needs_post"])
+        result = record_restore.restore_submission_grade(self.approve(args))
+        self.assertTrue(result["changed"])
+        self.assertEqual([w for w in self.writes if w[0] == "PUT"], [])
+        self.assertEqual(len(self.graphql_calls), 1)
+        self.assertFalse(record_restore.restore_submission_grade(self.approve(args))["changed"])
+
+    def test_automatic_post_assignment_is_not_posted_by_tool(self):
+        self.assignment.update(submission_types=["on_paper"], quiz_id=None, post_manually=False)
+        record_restore.restore_submission_grade(self.approve(self.grade_args()))
+        self.assertEqual(self.graphql_calls, [])
+
+    def test_post_that_never_lands_is_uncertain(self):
+        self.assignment.update(submission_types=["on_paper"], quiz_id=None, post_manually=True)
+        self.post_never_lands = True
+        with self.assertRaisesRegex(RuntimeError, "Do not automatically retry"):
+            record_restore.restore_submission_grade(self.approve(self.grade_args()))
+
+    def test_unverifiable_override_teardown_is_uncertain(self):
+        real = server.provisioning_list.side_effect
+        def flaky(path, query):
+            if path.endswith("/overrides") and any(w[0] == "DELETE" for w in self.writes):
+                raise RuntimeError("network")
+            return real(path, query)
+        server.provisioning_list.side_effect = flaky
+        with self.assertRaisesRegex(RuntimeError, "may still be open"):
+            record_restore.restore_quiz_attempt(self.approve(self.quiz_args()))
+
+    def test_read_back_failure_after_write_is_uncertain(self):
+        real = server.api_get.side_effect
+        def failing(path, query=None):
+            if path.endswith(f"/submissions/{U}") and any(w[0] == "DELETE" for w in self.writes):
+                raise RuntimeError("timeout")
+            return real(path, query)
+        server.api_get.side_effect = failing
+        with self.assertRaisesRegex(RuntimeError, "Do not automatically retry"):
+            record_restore.restore_quiz_attempt(self.approve(self.quiz_args()))
 
     def test_unknown_or_missing_fields_rejected(self):
         with self.assertRaises(ValueError):
