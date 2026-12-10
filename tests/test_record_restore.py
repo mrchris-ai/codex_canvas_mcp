@@ -7,7 +7,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from canvas_mcp import record_restore, server
+from canvas_mcp import server  # noqa: F401  (load server before its plug-in modules)
+from canvas_mcp import record_restore
 
 
 GRANTS = "approved_student_record_restore_grants"
