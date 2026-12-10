@@ -65,6 +65,10 @@ class RestoreFixture:
             return copy.deepcopy(self.quiz)
         if path == f"/api/v1/users/{U}/files":
             return copy.deepcopy(getattr(self, "user_files", []))
+        if path == "/api/v1/users/self":
+            return {"id": 8}
+        if path == f"/api/v1/courses/{C}/students/submissions":
+            return [copy.deepcopy(self.submission)] + copy.deepcopy(getattr(self, "other_submissions", []))
         raise AssertionError(path)
 
     def fake_list(self, path, query):
@@ -102,6 +106,16 @@ class RestoreFixture:
             self.submission.update(submission_type="online_upload", attempt=1,
                                    submitted_at="2026-12-09T00:00:00Z", attachments=[{"id": fid, "size": 13}])
             return {}
+        if method == "PUT" and "/comments/" in path:
+            cid = int(path.rsplit("/", 1)[1])
+            for c in self.submission["submission_comments"]:
+                if c.get("id") == cid:
+                    c["comment"] = data["comment"]
+            return {}
+        if method == "DELETE" and path.startswith("/api/v1/files/"):
+            fid = int(path.rsplit("/", 1)[1])
+            self.user_files = [f for f in getattr(self, "user_files", []) if f["id"] != fid]
+            return {"id": fid}
         if method == "PUT":
             sub = data["submission"]
             if "posted_grade" in sub:
@@ -312,7 +326,8 @@ class RecordRestoreTests(RestoreFixture, unittest.TestCase):
         tools = {t["name"]: t for t in record_restore.tools()}
         self.assertTrue(tools["canvas_preview_student_record_restore"]["annotations"]["readOnlyHint"])
         for name in ("canvas_restore_quiz_attempt", "canvas_restore_file_submission",
-                     "canvas_restore_submission_grade"):
+                     "canvas_restore_submission_grade", "canvas_restore_comment_rewrite",
+                     "canvas_restore_duplicate_upload_delete"):
             self.assertFalse(tools[name]["annotations"]["readOnlyHint"])
             self.assertTrue(tools[name]["annotations"]["destructiveHint"])
             self.assertIn(name, [t["name"] for t in server.TOOLS])
@@ -357,6 +372,63 @@ class RecordRestoreFileTests(RestoreFixture, unittest.TestCase):
             record_restore.restore_file_submission(self.approve(self.file_args()))
         self.assertEqual(self.writes[-1][0], "DELETE")
         self.assertEqual(self.overrides, [])
+
+
+class RecordRestoreCleanupTests(RestoreFixture, unittest.TestCase):
+    OLD, NEW = "Restored. Original comment: x", "INSTRUCTOR FEEDBACK: x\n\n\nRestored."
+
+    def setUp(self):
+        super().setUp()
+        self.assignment.update(submission_types=["online_upload"], quiz_id=None)
+        self.submission.update(submission_type="online_upload", attempt=1, submitted_at="2026-12-09T00:00:00Z",
+                               attachments=[{"id": 77, "size": 13}],
+                               submission_comments=[{"id": 5, "author_id": 8, "comment": self.OLD},
+                                                    {"id": 6, "author_id": 99, "comment": "teacher"}])
+        self.user_files = [{"id": 55, "display_name": "work.pdf", "size": 13},
+                           {"id": 77, "display_name": "work-1.pdf", "size": 13}]
+
+    def rewrite_args(self, **extra):
+        return {"operation": "comment_rewrite", "course_id": C, "canvas_user_id": U, "assignment_id": A,
+                "comment_id": 5, "old_comment": self.OLD, "new_comment": self.NEW, **extra}
+
+    def dup_args(self, **extra):
+        return {"operation": "duplicate_upload_delete", "course_id": C, "canvas_user_id": U, "assignment_id": A,
+                "file_id": 55, "file_name": "work.pdf", "size": 13, **extra}
+
+    def test_rewrite_replaces_own_comment_once(self):
+        result = record_restore.rewrite_comment(self.approve(self.rewrite_args()))
+        self.assertTrue(result["verified"])
+        self.assertEqual(self.submission["submission_comments"][0]["comment"], self.NEW)
+        self.assertFalse(record_restore.rewrite_comment(self.approve(self.rewrite_args()))["changed"])
+
+    def test_rewrite_refuses_other_authors_comment(self):
+        with self.assertRaisesRegex(ValueError, "this API user"):
+            record_restore.preview(self.rewrite_args(comment_id=6, old_comment="teacher"))
+
+    def test_rewrite_refuses_changed_text(self):
+        self.submission["submission_comments"][0]["comment"] = "edited by someone"
+        with self.assertRaisesRegex(ValueError, "no longer matches"):
+            record_restore.preview(self.rewrite_args())
+
+    def test_duplicate_upload_deleted_and_submitted_copy_kept(self):
+        result = record_restore.delete_duplicate_upload(self.approve(self.dup_args()))
+        self.assertEqual(result["deleted_file_id"], 55)
+        self.assertEqual([f["id"] for f in self.user_files], [77])
+        self.assertEqual([w[1] for w in self.writes], ["/api/v1/files/55"])
+
+    def test_submitted_copy_is_never_deleted(self):
+        with self.assertRaisesRegex(ValueError, "submitted copy"):
+            record_restore.preview(self.dup_args(file_id=77, file_name="work-1.pdf"))
+
+    def test_file_attached_elsewhere_is_never_deleted(self):
+        self.other_submissions = [{"attachments": [{"id": 55}]}]
+        with self.assertRaisesRegex(ValueError, "attached"):
+            record_restore.preview(self.dup_args())
+
+    def test_no_kept_copy_means_not_a_duplicate(self):
+        self.submission["attachments"] = []
+        with self.assertRaisesRegex(ValueError, "not a duplicate"):
+            record_restore.preview(self.dup_args())
 
 
 class RecordRestorePolicyTests(unittest.TestCase):

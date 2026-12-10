@@ -29,7 +29,7 @@ from typing import Any
 from canvas_mcp import server as api
 
 
-OPERATIONS = ("quiz_attempt", "file_submission", "grade")
+OPERATIONS = ("quiz_attempt", "file_submission", "grade", "comment_rewrite", "duplicate_upload_delete")
 POLICY_KEY = "approved_student_record_restore_grants"
 ROOT_SETTING = "CANVAS_RECORD_RESTORE_ROOT"
 MAX_RESTORE_FILE_BYTES = 50 * 1024 * 1024
@@ -49,6 +49,8 @@ OPERATION_FIELDS = {
     "quiz_attempt": {"quiz_id", "answers", "expected_score"},
     "file_submission": {"file_path", "sha256", "size"},
     "grade": {"score", "comment"},
+    "comment_rewrite": {"comment_id", "old_comment", "new_comment"},
+    "duplicate_upload_delete": {"file_id", "file_name", "size"},
 }
 GUIDANCE = (
     "Restore one identified student's lost record for one exact assignment from a trusted "
@@ -62,7 +64,11 @@ GUIDANCE = (
     "submit exactly the backed-up multiple-choice answers, opening the quiz for that student only "
     "through a temporary override that is always deleted, and verifies the automatic score. "
     "file_submission submits one PDF under CANVAS_RECORD_RESTORE_ROOT for the student. "
-    "grade sets one score, late status none and one comment. Existing submissions and different "
+    "grade sets one score, late status none and one comment. comment_rewrite replaces the exact "
+    "text of one comment this API user wrote on the restored submission (for readability; it never "
+    "edits other people's comments). duplicate_upload_delete removes one restore upload left in the "
+    "student's files that is not attached to any of the student's submissions, only when the "
+    "assignment's submission already holds a same-size copy. Existing submissions and different "
     "existing scores are never overwritten. Never automatically retry an uncertain write; inspect "
     "the submission through read-only tools first."
 )
@@ -78,12 +84,21 @@ def _sha256_text(value: Any) -> str:
     return value
 
 
+def _comment_text(value: Any, key: str, allow_empty: bool) -> str:
+    if not isinstance(value, str) or len(value) > MAX_COMMENT_CHARS or (not allow_empty and not value.strip()):
+        raise ValueError(f"{key} must be a string of at most 4000 characters"
+                         + ("." if allow_empty else " and not blank."))
+    if any(ord(c) < 32 and c not in "\n\t" for c in value):
+        raise ValueError(f"{key} cannot contain control characters.")
+    return value
+
+
 def target(args: Any, apply: bool = False) -> dict[str, Any]:
     if not isinstance(args, dict):
         raise ValueError("Record restore requires an object.")
     operation = args.get("operation")
     if operation not in OPERATIONS:
-        raise ValueError("operation must be quiz_attempt, file_submission, or grade.")
+        raise ValueError("operation must be one of: " + ", ".join(OPERATIONS) + ".")
     expected = BASE_FIELDS | OPERATION_FIELDS[operation] | ({"confirmation"} if apply else set())
     if set(args) != expected:
         raise ValueError("Record restore requires only the exact documented fields for this operation.")
@@ -115,14 +130,22 @@ def target(args: Any, apply: bool = False) -> dict[str, Any]:
         if isinstance(size, bool) or not isinstance(size, int) or not 0 < size <= MAX_RESTORE_FILE_BYTES:
             raise ValueError("size must be a positive integer no larger than 50 MiB.")
         result["size"] = size
-    else:
+    elif operation == "grade":
         result["score"] = api.require_number(args["score"], "score")
-        comment = args["comment"]
-        if not isinstance(comment, str) or len(comment) > MAX_COMMENT_CHARS:
-            raise ValueError("comment must be a string of at most 4000 characters (may be empty).")
-        if any(ord(c) < 32 and c not in "\n\t" for c in comment):
-            raise ValueError("comment cannot contain control characters.")
-        result["comment"] = comment
+        result["comment"] = _comment_text(args["comment"], "comment", allow_empty=True)
+    elif operation == "comment_rewrite":
+        result["comment_id"] = api.require_positive_id(args["comment_id"], "comment_id")
+        result["old_comment"] = _comment_text(args["old_comment"], "old_comment", allow_empty=False)
+        result["new_comment"] = _comment_text(args["new_comment"], "new_comment", allow_empty=False)
+        if result["old_comment"] == result["new_comment"]:
+            raise ValueError("new_comment must differ from old_comment.")
+    else:
+        result["file_id"] = api.require_positive_id(args["file_id"], "file_id")
+        result["file_name"] = api.require_text(args["file_name"], "file_name", 255)
+        size = args["size"]
+        if isinstance(size, bool) or not isinstance(size, int) or not 0 < size <= MAX_RESTORE_FILE_BYTES:
+            raise ValueError("size must be a positive integer no larger than 50 MiB.")
+        result["size"] = size
     return result
 
 
@@ -249,6 +272,48 @@ def _is_unsubmitted(submission: dict[str, Any]) -> bool:
     return not submission.get("submitted_at") and not submission.get("attempt")
 
 
+def _comment_context(t: dict[str, Any], submission: dict[str, Any]) -> dict[str, Any]:
+    matches = [c for c in submission.get("submission_comments") or [] if c.get("id") == t["comment_id"]]
+    if len(matches) != 1:
+        raise ValueError("The comment is not on this student's submission for this assignment.")
+    comment = matches[0]
+    me = api.api_get("/api/v1/users/self", {})
+    if not isinstance(me, dict) or comment.get("author_id") != me.get("id"):
+        raise ValueError("Only a comment written by this API user can be rewritten.")
+    text = comment.get("comment")
+    if text == t["new_comment"]:
+        return {"already_restored": True}
+    if text != t["old_comment"]:
+        raise ValueError("The comment text no longer matches old_comment; it will not be changed.")
+    return {"already_restored": False}
+
+
+def _student_files_named(t: dict[str, Any]) -> list[dict[str, Any]]:
+    files = api.api_get(f"/api/v1/users/{t['canvas_user_id']}/files",
+                        {"search_term": t["file_name"], "per_page": 100})
+    return [f for f in files or [] if isinstance(f, dict)]
+
+
+def _duplicate_upload_context(t: dict[str, Any], submission: dict[str, Any]) -> dict[str, Any]:
+    present = [f for f in _student_files_named(t) if f.get("id") == t["file_id"]]
+    if not present:
+        return {"already_restored": True}
+    f = present[0]
+    if f.get("display_name") != t["file_name"] or f.get("size") != t["size"]:
+        raise ValueError("The file's name or size does not match the request.")
+    kept = [a for a in submission.get("attachments") or [] if a.get("size") == t["size"]]
+    if submission.get("submission_type") != "online_upload" or not kept:
+        raise ValueError("The submission does not hold a same-size copy; the upload is not a duplicate.")
+    if any(a.get("id") == t["file_id"] for a in kept):
+        raise ValueError("The file is the submitted copy itself; it will not be deleted.")
+    every = api.api_get(f"/api/v1/courses/{t['course_id']}/students/submissions",
+                        {"student_ids[]": [str(t["canvas_user_id"])], "per_page": 100})
+    for s in every or []:
+        if any(a.get("id") == t["file_id"] for a in s.get("attachments") or []):
+            raise ValueError("The file is attached to one of the student's submissions; it will not be deleted.")
+    return {"already_restored": False, "kept_submission_file_ids": [a.get("id") for a in kept]}
+
+
 def preflight(t: dict[str, Any]) -> dict[str, Any]:
     common = _common(t)
     submission = common["submission"]
@@ -282,6 +347,10 @@ def preflight(t: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError("The student already has a submission; it will not be overwritten.")
             if _student_overrides(t):
                 raise ValueError("The student already has an assignment override; inspect it first.")
+    elif op == "comment_rewrite":
+        result.update(_comment_context(t, submission))
+    elif op == "duplicate_upload_delete":
+        result.update(_duplicate_upload_context(t, submission))
     else:
         current = submission.get("score")
         if current is not None and abs(float(current) - t["score"]) > 1e-6:
@@ -493,11 +562,48 @@ def _post_for_student(t: dict[str, Any]) -> None:
             return
     raise RuntimeError("the grade was not posted within the wait period")
 
+def rewrite_comment(args: dict[str, Any]) -> dict[str, Any]:
+    t = target(args, apply=True)
+    if t["operation"] != "comment_rewrite":
+        raise ValueError("This tool rewrites only comment_rewrite operations.")
+    require_approval(t, args["confirmation"])
+    if preflight(t)["already_restored"]:
+        return {"target": t, "changed": False, "verified": True}
+    c, a, u = t["course_id"], t["assignment_id"], t["canvas_user_id"]
+    try:
+        api.request_api("PUT", f"/api/v1/courses/{c}/assignments/{a}/submissions/{u}/comments/{t['comment_id']}",
+                        data={"comment": t["new_comment"]})
+        after = [x for x in _submission(t).get("submission_comments") or [] if x.get("id") == t["comment_id"]]
+        if len(after) != 1 or after[0].get("comment") != t["new_comment"]:
+            raise RuntimeError("read-back did not show the rewritten comment")
+    except Exception as exc:
+        raise _uncertain(t, exc) from exc
+    return {"target": t, "changed": True, "verified": True}
+
+
+def delete_duplicate_upload(args: dict[str, Any]) -> dict[str, Any]:
+    t = target(args, apply=True)
+    if t["operation"] != "duplicate_upload_delete":
+        raise ValueError("This tool deletes only duplicate_upload_delete operations.")
+    require_approval(t, args["confirmation"])
+    if preflight(t)["already_restored"]:
+        return {"target": t, "changed": False, "verified": True}
+    try:
+        api.request_api("DELETE", f"/api/v1/files/{t['file_id']}")
+        if any(f.get("id") == t["file_id"] for f in _student_files_named(t)):
+            raise RuntimeError("the file is still listed in the student's files")
+    except Exception as exc:
+        raise _uncertain(t, exc) from exc
+    return {"target": t, "changed": True, "verified": True, "deleted_file_id": t["file_id"]}
+
+
 RUNNERS = {
     "canvas_preview_student_record_restore": preview,
     "canvas_restore_quiz_attempt": restore_quiz_attempt,
     "canvas_restore_file_submission": restore_file_submission,
     "canvas_restore_submission_grade": restore_submission_grade,
+    "canvas_restore_comment_rewrite": rewrite_comment,
+    "canvas_restore_duplicate_upload_delete": delete_duplicate_upload,
 }
 
 
@@ -519,6 +625,12 @@ def tools() -> list[dict[str, Any]]:
             "size": {"type": "integer", "minimum": 1, "maximum": MAX_RESTORE_FILE_BYTES}}
     grade = {"score": {"type": "number", "minimum": 0},
              "comment": {"type": "string", "maxLength": MAX_COMMENT_CHARS}}
+    rewrite = {"comment_id": {"type": "integer", "minimum": 1},
+               "old_comment": {"type": "string", "minLength": 1, "maxLength": MAX_COMMENT_CHARS},
+               "new_comment": {"type": "string", "minLength": 1, "maxLength": MAX_COMMENT_CHARS}}
+    duplicate = {"file_id": {"type": "integer", "minimum": 1},
+                 "file_name": {"type": "string", "minLength": 1, "maxLength": 255},
+                 "size": {"type": "integer", "minimum": 1, "maximum": MAX_RESTORE_FILE_BYTES}}
     confirm = {"confirmation": {"type": "string"}}
 
     def schema(op: str, props: dict[str, Any], write: bool) -> dict[str, Any]:
@@ -526,7 +638,7 @@ def tools() -> list[dict[str, Any]]:
         return {"type": "object", "properties": properties, "required": list(properties),
                 "additionalProperties": False}
 
-    preview_props = {"operation": {"type": "string", "enum": list(OPERATIONS)}, **ids, **quiz, **file, **grade}
+    preview_props = {"operation": {"type": "string", "enum": list(OPERATIONS)}, **ids, **quiz, **file, **grade, **rewrite, **duplicate}
     preview_schema = {"type": "object", "properties": preview_props,
                       "required": ["operation", "course_id", "canvas_user_id", "assignment_id"],
                       "additionalProperties": False}
@@ -535,7 +647,9 @@ def tools() -> list[dict[str, Any]]:
                "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True}}]
     for name, op, props in (("canvas_restore_quiz_attempt", "quiz_attempt", quiz),
                             ("canvas_restore_file_submission", "file_submission", file),
-                            ("canvas_restore_submission_grade", "grade", grade)):
+                            ("canvas_restore_submission_grade", "grade", grade),
+                            ("canvas_restore_comment_rewrite", "comment_rewrite", rewrite),
+                            ("canvas_restore_duplicate_upload_delete", "duplicate_upload_delete", duplicate)):
         result.append({"name": name, "description": GUIDANCE, "inputSchema": schema(op, props, True),
                        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False}})
     return result
